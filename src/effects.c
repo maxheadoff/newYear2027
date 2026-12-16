@@ -1,6 +1,8 @@
 #include "matrix.h"
 #include "effects.h"
 #include <stdlib.h>
+#include <math.h>
+#include <stdbool.h>
 
 // --- Эффект: Новогодний снегопад ---
 void Effect_Snowfall(void) {
@@ -36,10 +38,6 @@ void Effect_Snowfall(void) {
     }
 }
 
-
-#include <math.h>
-#include <stdlib.h>
-#include <stdbool.h>
 
 #define MAX_RIPPLES 5       // Максимум одновременных волн на экране
 #define MAX_RADIUS  23.0f   // Максимальный радиус (диагональ матрицы 16x16 ~ 22.6)
