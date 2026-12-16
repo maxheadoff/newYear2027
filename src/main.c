@@ -12,6 +12,14 @@
 #define WS2812_1      76  // ~0.80 мкс (логическая 1)
 #define WS2812_0      38  // ~0.40 мкс (логический 0)
 
+#define MAX_CURRENT_MA      7000  // Лимит вашего БП в мА (например, 3 А)
+#define LED_IDLE_MA         1     // Ток покоя 1 диода (~1 мА)
+#define CHANNEL_MAX_MA      20    // Ток 1 канала R/G/B на максимуме (~20 мА)
+
+// --- Кнопка B1 на плате Nucleo (PC13, нажатие замыкает на GND) ---
+#define BTN_GPIO_PORT        GPIOC
+#define BTN_PIN              GPIO_PIN_13
+
 // --- Глобальные переменные ---
 TIM_HandleTypeDef htim1;
 DMA_HandleTypeDef hdma_tim1_ch1;
@@ -27,6 +35,30 @@ static void MX_DMA_Init(void);
 static void MX_TIM1_Init(void);
 void WS2812_Show(void);
 
+
+uint16_t WS2812_CalcBrightnessScale(uint32_t max_ma) {
+    uint32_t total_brightness = 0;
+
+    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+        total_brightness += led_rgb[i][0] + led_rgb[i][1] + led_rgb[i][2];
+    }
+
+    uint32_t idle_ma = NUM_LEDS * LED_IDLE_MA;
+    if (max_ma <= idle_ma) return 0;
+
+    uint32_t active_ma = (total_brightness * CHANNEL_MAX_MA) / 255;
+    uint32_t estimated_ma = idle_ma + active_ma;
+
+    // Если укладываемся в лимит БП — возвращаем 256 (масштаб 1.0)
+    if (estimated_ma <= max_ma) {
+        return 256;
+    }
+
+    // Иначе вычисляем коэффициент сжатия (в долях от 256)
+    uint32_t allowed_active_ma = max_ma - idle_ma;
+    return (uint16_t)((allowed_active_ma * 256) / active_ma);
+}
+
 // --- Точка входа ---
 int main(void) {
     HAL_Init();
@@ -41,10 +73,26 @@ int main(void) {
     WS2812_Show();
     HAL_Delay(50);
 
+    // EFFECTS[] инициализирована статически (см. effects.c), здесь только выбор активного эффекта
+    uint8_t effect_idx = 0;
+    uint8_t btn_was_down = 0;
+
     while (1) {
-        Effect_Snowfall();
+        // Опрос кнопки B1 раз в кадр (~65 мс) — такой шаг сам подавляет дребезг
+        uint8_t btn_down = (HAL_GPIO_ReadPin(BTN_GPIO_PORT, BTN_PIN) == GPIO_PIN_RESET);
+
+        if (btn_down && !btn_was_down) {
+            effect_idx = (effect_idx + 1) % EFFECT_COUNT;
+            memset(led_rgb, 0, sizeof(led_rgb)); // стираем кадр предыдущего эффекта
+            if (EFFECTS[effect_idx].reset) {
+                EFFECTS[effect_idx].reset();
+            }
+        }
+        btn_was_down = btn_down;
+
+        EFFECTS[effect_idx].run();
         WS2812_Show();
-        HAL_Delay(65); // Скорость падения снега (меньше значение -> быстрее)
+        HAL_Delay(65); // Скорость анимации (меньше значение -> быстрее)
     }
 }
 
@@ -69,10 +117,17 @@ void WS2812_Show(void) {
     // Ждем завершения предыдущей отправки, если она еще идет
     while (dma_busy);
 
+    // Масштаб яркости кадра по бюджету тока блока питания (256 = 1.0)
+    uint16_t scale = WS2812_CalcBrightnessScale(MAX_CURRENT_MA);
+
     uint32_t buf_idx = 0;
     for (uint16_t i = 0; i < NUM_LEDS; i++) {
         // WS2812B принимает цвета в порядке G -> R -> B (старшим битом вперед)
-        uint8_t grb[3] = { led_rgb[i][1], led_rgb[i][0], led_rgb[i][2] };
+        uint8_t grb[3] = {
+            (uint8_t)((led_rgb[i][1] * scale) >> 8),
+            (uint8_t)((led_rgb[i][0] * scale) >> 8),
+            (uint8_t)((led_rgb[i][2] * scale) >> 8)
+        };
 
         for (uint8_t c = 0; c < 3; c++) {
             for (int8_t bit = 7; bit >= 0; bit--) {
@@ -138,6 +193,7 @@ static void MX_GPIO_Init(void) {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
 
     __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
 
     // Настройка PA8 как альтернативной функции TIM1_CH1
     GPIO_InitStruct.Pin = GPIO_PIN_8;
@@ -146,6 +202,12 @@ static void MX_GPIO_Init(void) {
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     GPIO_InitStruct.Alternate = GPIO_AF1_TIM1;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    // Кнопка B1 (PC13): вход с внутренней подтяжкой к питанию
+    GPIO_InitStruct.Pin = BTN_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(BTN_GPIO_PORT, &GPIO_InitStruct);
 }
 
 static void MX_DMA_Init(void) {
