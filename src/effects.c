@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <stdbool.h>
+#include <string.h>
 
 // --- Эффект: Новогодний снегопад ---
 void Effect_Snowfall(void) {
@@ -180,9 +181,101 @@ void Effect_WaterRipples_Reset(void) {
     spawn_cooldown = 0;
 }
 
+// --- Эффект: Бегущий огонь (три червяка по 8 пикселей идут по строкам снизу вверх) ---
+#define WORM_LEN        8
+#define WORM_COUNT      3
+#define WORM_SPEED      1   // шагов пути за кадр (2 -> вдвое быстрее)
+#define WORM_PATH_LEN   (MATRIX_WIDTH * MATRIX_HEIGHT)   // длина пути по змейке (256 шагов)
+
+typedef struct {
+    uint16_t pos;       // шаг головы вдоль пути
+    uint8_t r, g, b;    // чистый цвет червяка
+} Worm_t;
+
+// Начальные позиции разнесены по пути, чтобы червяки не шли друг за другом
+static const uint16_t worm_start_pos[WORM_COUNT] = {
+    0,
+    WORM_PATH_LEN / 3,
+    2 * WORM_PATH_LEN / 3
+};
+
+static Worm_t worms[WORM_COUNT] = {
+    { 0,                     255, 0,   0   },  // красный
+    { WORM_PATH_LEN / 3,     0,   255, 0   },  // зелёный
+    { 2 * WORM_PATH_LEN / 3, 0,   0,   255 }   // синий
+};
+
+// Шаг пути -> координаты: строка слева направо / справа налево (змейка), снизу вверх
+static void Worm_StepToXY(uint16_t step, uint8_t *x, uint8_t *y) {
+    uint8_t row = (uint8_t)(step / MATRIX_WIDTH);   // 0 = нижняя строка матрицы
+    uint8_t col = (uint8_t)(step % MATRIX_WIDTH);
+
+    *y = (uint8_t)(MATRIX_HEIGHT - 1 - row);
+    *x = (row % 2 == 0) ? col : (uint8_t)(MATRIX_WIDTH - 1 - col);
+}
+
+void Effect_FireWorms(void) {
+    // Рисуем кадр с нуля: цвет червяков чистый, без шлейфа
+    memset(led_rgb, 0, sizeof(led_rgb));
+
+    for (uint8_t i = 0; i < WORM_COUNT; i++) {
+        // Тело червяка — WORM_LEN пикселей пути от головы назад
+        for (uint8_t k = 0; k < WORM_LEN; k++) {
+            if (k > worms[i].pos) break;            // хвост ещё не въехал на матрицу
+            uint16_t step = worms[i].pos - k;
+            if (step >= WORM_PATH_LEN) continue;    // голова уже выше верхней строки
+
+            uint8_t x, y;
+            Worm_StepToXY(step, &x, &y);
+            WS2812_SetPixel(x, y, worms[i].r, worms[i].g, worms[i].b);
+        }
+
+        // Сдвиг на шаг вверх; вышел за верх — заходит заново с нижней строки
+        worms[i].pos += WORM_SPEED;
+        if (worms[i].pos >= WORM_PATH_LEN + WORM_LEN) {
+            worms[i].pos = 0;
+        }
+    }
+}
+
+void Effect_FireWorms_Reset(void) {
+    for (uint8_t i = 0; i < WORM_COUNT; i++) {
+        worms[i].pos = worm_start_pos[i];
+    }
+}
+
+// --- ДИАГНОСТИКА (временный эффект): статичная заливка + метки концов цепочки ---
+void Effect_TestFill(void) {
+    static uint8_t tick = 0;
+    static uint8_t on = 1;
+
+    // Меняем фазу примерно раз в полсекунды (8 кадров по 65 мс)
+    if (++tick >= 8) {
+        tick = 0;
+        on ^= 1;
+    }
+
+    // Поле мигает целиком: диод, который не обновляется, сразу видно
+    uint8_t level = on ? 60 : 0;
+    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+        led_rgb[i][0] = level;
+        led_rgb[i][1] = level;
+        led_rgb[i][2] = level;
+    }
+
+    if (on) {
+        // Метки концов цепочки: индекс 0 — красный, индекс 255 — синий
+        led_rgb[0][0] = 255; led_rgb[0][1] = 0; led_rgb[0][2] = 0;
+        led_rgb[NUM_LEDS - 1][0] = 0; led_rgb[NUM_LEDS - 1][1] = 0; led_rgb[NUM_LEDS - 1][2] = 255;
+    }
+}
+
 // --- Таблица эффектов (перебор по кнопке B1) ---
+// Effect_TestFill (диагностическая мигающая заливка) намеренно не в таблице —
+// код оставлен, чтобы при необходимости быстро включить его обратно.
 const Effect_t EFFECTS[] = {
     { Effect_Snowfall,     NULL },
-    { Effect_WaterRipples, Effect_WaterRipples_Reset }
+    { Effect_WaterRipples, Effect_WaterRipples_Reset },
+    { Effect_FireWorms,    Effect_FireWorms_Reset }
 };
 const uint8_t EFFECT_COUNT = (uint8_t)(sizeof(EFFECTS) / sizeof(EFFECTS[0]));

@@ -4,21 +4,27 @@
 
 #include "matrix.h"
 #include "effects.h"
+#include "mic.h"
 
 #define RESET_SLOTS   50  // Пауза > 50 мкс для фиксации цвета (50 * 1.25 мкс = 62.5 мкс)
 #define DMA_BUF_LEN   (NUM_LEDS * 24 + RESET_SLOTS)
 
-// Тайминги для таймера на 96 МГц (период ARR = 119 -> частота 800 кГц)
-#define WS2812_1      76  // ~0.80 мкс (логическая 1)
-#define WS2812_0      38  // ~0.40 мкс (логический 0)
+// Тайминги для таймера на 84 МГц (период ARR = 104 -> частота 800 кГц)
+#define WS2812_1      71  // ~0.80 мкс (логическая 1)
+#define WS2812_0      34  // ~0.40 мкс (логический 0)
 
 #define MAX_CURRENT_MA      7000  // Лимит вашего БП в мА (например, 3 А)
 #define LED_IDLE_MA         1     // Ток покоя 1 диода (~1 мА)
 #define CHANNEL_MAX_MA      20    // Ток 1 канала R/G/B на максимуме (~20 мА)
 
-// --- Кнопка B1 на плате Nucleo (PC13, нажатие замыкает на GND) ---
-#define BTN_GPIO_PORT        GPIOC
-#define BTN_PIN              GPIO_PIN_13
+// --- Кнопка KEY на Black Pill (PA0, нажатие замыкает на GND) ---
+#define BTN_GPIO_PORT        GPIOA
+#define BTN_PIN              GPIO_PIN_0
+
+// --- Микрофон KY-037 (см. mic.c) ---
+#define MIC_LISTEN_WINDOWS   8   // сколько раз за кадр измеряем громкость
+#define MIC_LISTEN_STEP_MS   7   // пауза между измерениями, мс (8 * 7 = 56 мс)
+#define MIC_COOLDOWN_FRAMES  14  // ~1 с: не реагировать на звук после переключения
 
 // --- Глобальные переменные ---
 TIM_HandleTypeDef htim1;
@@ -62,11 +68,12 @@ uint16_t WS2812_CalcBrightnessScale(uint32_t max_ma) {
 // --- Точка входа ---
 int main(void) {
     HAL_Init();
-    SystemClock_Config(); // 96 МГц
+    SystemClock_Config(); // 84 МГц
 
     MX_GPIO_Init();
     MX_DMA_Init();
     MX_TIM1_Init();
+    Mic_Init();
 
     // Очищаем матрицу при старте
     memset(led_rgb, 0, sizeof(led_rgb));
@@ -76,23 +83,41 @@ int main(void) {
     // EFFECTS[] инициализирована статически (см. effects.c), здесь только выбор активного эффекта
     uint8_t effect_idx = 0;
     uint8_t btn_was_down = 0;
+    uint8_t mic_cooldown = 0;   // кадры, в течение которых микрофон игнорируется
+    uint8_t mic_triggered = 0;  // звук попросил переключить эффект
 
     while (1) {
         // Опрос кнопки B1 раз в кадр (~65 мс) — такой шаг сам подавляет дребезг
         uint8_t btn_down = (HAL_GPIO_ReadPin(BTN_GPIO_PORT, BTN_PIN) == GPIO_PIN_RESET);
 
-        if (btn_down && !btn_was_down) {
+        if ((btn_down && !btn_was_down) || mic_triggered) {
             effect_idx = (effect_idx + 1) % EFFECT_COUNT;
             memset(led_rgb, 0, sizeof(led_rgb)); // стираем кадр предыдущего эффекта
             if (EFFECTS[effect_idx].reset) {
                 EFFECTS[effect_idx].reset();
             }
+            mic_cooldown = MIC_COOLDOWN_FRAMES;  // после смены эффекта микрофон молчит
         }
         btn_was_down = btn_down;
+        mic_triggered = 0;
 
         EFFECTS[effect_idx].run();
         WS2812_Show();
-        HAL_Delay(65); // Скорость анимации (меньше значение -> быстрее)
+
+        // Пауза кадра: слушаем микрофон (8 окон по ~1 мс с шагом 7 мс)
+        uint16_t mic_level = 0;
+        for (uint8_t i = 0; i < MIC_LISTEN_WINDOWS; i++) {
+            uint16_t v = Mic_GetVolume();
+            if (v > mic_level) mic_level = v;
+            HAL_Delay(MIC_LISTEN_STEP_MS);
+        }
+
+        if (mic_cooldown > 0) {
+            mic_cooldown--;
+        } else if (mic_level >= MIC_TRIGGER_LEVEL) {
+            mic_triggered = 1;                   // переключимся в начале следующего кадра
+            mic_cooldown = MIC_COOLDOWN_FRAMES;
+        }
     }
 }
 
@@ -168,32 +193,45 @@ void SystemClock_Config(void) {
     __HAL_RCC_PWR_CLK_ENABLE();
     __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
 
-    // HSI (16 МГц) / 8 * 96 / 2 = 96 МГц SYSCLK
-    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
-    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    // Основной вариант: внешний кварц 25 МГц (Black Pill) -> 84 МГц SYSCLK.
+    // 25 / 25 = 1 МГц; * 336 = 336 МГц; / 4 = 84 МГц; / 7 = 48 МГц для USB.
+    // Кварц, в отличие от внутреннего RC (HSI), не реагирует на пульсации питания.
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    RCC_OscInitStruct.HSEState = RCC_HSE_ON;
     RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
-    RCC_OscInitStruct.PLL.PLLM = 8;
-    RCC_OscInitStruct.PLL.PLLN = 96;
-    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
-    RCC_OscInitStruct.PLL.PLLQ = 4;
-    HAL_RCC_OscConfig(&RCC_OscInitStruct);
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+    RCC_OscInitStruct.PLL.PLLM = 25;
+    RCC_OscInitStruct.PLL.PLLN = 336;
+    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;
+    RCC_OscInitStruct.PLL.PLLQ = 7;
+
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
+        // Кварц не запустился — откат на HSI, но с тем же итогом 84 МГц
+        RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+        RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+        RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+        RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+        RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+        RCC_OscInitStruct.PLL.PLLM = 8;
+        RCC_OscInitStruct.PLL.PLLN = 168;
+        RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;
+        RCC_OscInitStruct.PLL.PLLQ = 7;
+        HAL_RCC_OscConfig(&RCC_OscInitStruct);
+    }
 
     RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
                                   RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
     RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
-    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;  // 96 МГц
-    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;   // 48 МГц
-    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;   // 96 МГц (TIM1 сидит на APB2!)
-    HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_3);
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;  // 84 МГц
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;   // 42 МГц (максимум для F401)
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;   // 84 МГц (TIM1 сидит на APB2!)
+    HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2);
 }
 
 static void MX_GPIO_Init(void) {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
 
     __HAL_RCC_GPIOA_CLK_ENABLE();
-    __HAL_RCC_GPIOC_CLK_ENABLE();
 
     // Настройка PA8 как альтернативной функции TIM1_CH1
     GPIO_InitStruct.Pin = GPIO_PIN_8;
@@ -203,7 +241,7 @@ static void MX_GPIO_Init(void) {
     GPIO_InitStruct.Alternate = GPIO_AF1_TIM1;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-    // Кнопка B1 (PC13): вход с внутренней подтяжкой к питанию
+    // Кнопка KEY (PA0) на Black Pill: вход с внутренней подтяжкой к питанию
     GPIO_InitStruct.Pin = BTN_PIN;
     GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
     GPIO_InitStruct.Pull = GPIO_PULLUP;
@@ -226,7 +264,7 @@ static void MX_TIM1_Init(void) {
     htim1.Instance = TIM1;
     htim1.Init.Prescaler = 0;
     htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
-    htim1.Init.Period = 119; // 96 МГц / (119 + 1) = 800 кГц
+    htim1.Init.Period = 104; // 84 МГц / (104 + 1) = 800 кГц
     htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
     htim1.Init.RepetitionCounter = 0;
     htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
