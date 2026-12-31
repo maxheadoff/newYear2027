@@ -5,6 +5,7 @@
 #include "matrix.h"
 #include "effects.h"
 #include "mic.h"
+#include "joystick.h"
 
 #define RESET_SLOTS   50  // Пауза > 50 мкс для фиксации цвета (50 * 1.25 мкс = 62.5 мкс)
 #define DMA_BUF_LEN   (NUM_LEDS * 24 + RESET_SLOTS)
@@ -22,9 +23,16 @@
 #define BTN_PIN              GPIO_PIN_0
 
 // --- Микрофон KY-037 (см. mic.c) ---
-#define MIC_LISTEN_WINDOWS   8   // сколько раз за кадр измеряем громкость
-#define MIC_LISTEN_STEP_MS   7   // пауза между измерениями, мс (8 * 7 = 56 мс)
-#define MIC_COOLDOWN_FRAMES  14  // ~1 с: не реагировать на звук после переключения
+#define MIC_POLL_MS        8     // как часто слушаем микрофон, мс
+#define MIC_COOLDOWN_MS    1000  // пауза после смены эффекта, мс
+#define MIC_EQ_SILENCE_LEVEL 60    // ниже этой громкости — считаем, что звука нет
+#define MIC_EQ_SILENCE_MS  60000UL // столько тишины — и эквалайзер уходит сам, мс
+
+// --- Режимы оси Y джойстика (переключаются коротким нажатием SW) ---
+#define Y_MODE_BRIGHTNESS    0    // Y меняет яркость
+#define Y_MODE_SPEED         1    // Y меняет скорость анимации
+#define Y_MODE_MIC_CALIB     2    // Y калибрует порог микрофона (экран — эквалайзер)
+#define MIC_CALIB_TIMEOUT_MS 3500 // авто-выход из калибровки по бездействию, мс
 
 // --- Глобальные переменные ---
 TIM_HandleTypeDef htim1;
@@ -34,12 +42,16 @@ uint8_t led_rgb[NUM_LEDS][3];     // Буфер цветов [индекс][R, G
 uint16_t pwm_dma_buf[DMA_BUF_LEN]; // Буфер скважности ШИМ для DMA
 volatile uint8_t dma_busy = 0;     // Флаг занятости DMA
 
+// Период кадра, мс — скорость анимации (меняется джойстиком по оси Y)
+uint16_t effect_speed_ms = JOY_SPEED_DEFAULT;
+
 // --- Прототипы функций ---
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_TIM1_Init(void);
-void WS2812_Show(void);
+void WS2812_Show(uint8_t brightness);
+static void Draw_MicCalibration(void);
 
 
 uint16_t WS2812_CalcBrightnessScale(uint32_t max_ma) {
@@ -74,49 +86,177 @@ int main(void) {
     MX_DMA_Init();
     MX_TIM1_Init();
     Mic_Init();
+    Joystick_Init();
 
     // Очищаем матрицу при старте
     memset(led_rgb, 0, sizeof(led_rgb));
-    WS2812_Show();
+    WS2812_Show(MAX_BRIGHTNESS);
     HAL_Delay(50);
 
-    // EFFECTS[] инициализирована статически (см. effects.c), здесь только выбор активного эффекта
-    uint8_t effect_idx = 0;
-    uint8_t btn_was_down = 0;
-    uint8_t mic_cooldown = 0;   // кадры, в течение которых микрофон игнорируется
-    uint8_t mic_triggered = 0;  // звук попросил переключить эффект
+    // --- Состояние управления ---
+    uint8_t  effect_idx = 0;
+    uint8_t  btn_was_down = 0;
+    uint8_t  mic_enabled = 1;                 // реакция на звук (длинное нажатие SW)
+    uint8_t  y_mode = Y_MODE_BRIGHTNESS;      // что меняет ось Y (см. Y_MODE_*)
+    uint8_t  brightness = MAX_BRIGHTNESS;     // 0..MAX_BRIGHTNESS
+    uint32_t last_frame_ms = HAL_GetTick();
+    uint32_t last_mic_ms = 0;
+    uint32_t mic_cooldown_till = 0;
+    uint32_t last_cal_activity_ms = 0;        // последнее действие в калибровке микрофона
+    uint32_t last_sound_ms = 0;               // когда микрофон последний раз слышал звук
 
     while (1) {
-        // Опрос кнопки B1 раз в кадр (~65 мс) — такой шаг сам подавляет дребезг
-        uint8_t btn_down = (HAL_GPIO_ReadPin(BTN_GPIO_PORT, BTN_PIN) == GPIO_PIN_RESET);
+        uint32_t now = HAL_GetTick();
+        int8_t effect_step = 0;
 
-        if ((btn_down && !btn_was_down) || mic_triggered) {
-            effect_idx = (effect_idx + 1) % EFFECT_COUNT;
+        // --- Джойстик (сам ограничивает частоту опроса АЦП) ---
+        Joystick_Event_t ev = Joystick_Update();
+        switch (ev) {
+            case JOY_EVENT_PREV_EFFECT: effect_step = -1; break;
+            case JOY_EVENT_NEXT_EFFECT: effect_step = +1; break;
+            case JOY_EVENT_MODE_TOGGLE:
+                y_mode = (uint8_t)((y_mode + 1) % 3);   // яркость -> скорость -> калибровка
+                if (y_mode == Y_MODE_MIC_CALIB) {
+                    last_cal_activity_ms = now;         // запустить таймер авто-выхода
+                }
+                break;
+            case JOY_EVENT_MIC_TOGGLE:  mic_enabled ^= 1; break;
+            case JOY_EVENT_INC:
+            case JOY_EVENT_DEC: {
+                int16_t dir = (ev == JOY_EVENT_INC) ? 1 : -1;
+                if (y_mode == Y_MODE_BRIGHTNESS) {
+                    int16_t v = (int16_t)brightness + dir * (int16_t)JOY_BRIGHTNESS_STEP;
+                    if (v < 0) v = 0;
+                    if (v > (int16_t)MAX_BRIGHTNESS) v = (int16_t)MAX_BRIGHTNESS;
+                    brightness = (uint8_t)v;
+                } else if (y_mode == Y_MODE_SPEED) {
+                    int16_t v = (int16_t)effect_speed_ms + dir * (int16_t)JOY_SPEED_STEP;
+                    if (v < (int16_t)JOY_SPEED_MIN) v = (int16_t)JOY_SPEED_MIN;
+                    if (v > (int16_t)JOY_SPEED_MAX) v = (int16_t)JOY_SPEED_MAX;
+                    effect_speed_ms = (uint16_t)v;
+                } else {
+                    // Калибровка микрофона: двигаем порог срабатывания
+                    int16_t v = (int16_t)g_mic_threshold + dir * (int16_t)MIC_THRESH_STEP;
+                    if (v < (int16_t)MIC_THRESH_MIN) v = (int16_t)MIC_THRESH_MIN;
+                    if (v > (int16_t)MIC_THRESH_MAX) v = (int16_t)MIC_THRESH_MAX;
+                    g_mic_threshold = (uint16_t)v;
+                    last_cal_activity_ms = now;   // продлеваем пребывание в режиме
+                }
+                break;
+            }
+            default: break;
+        }
+
+        // --- Авто-выход из калибровки микрофона по бездействию ---
+        if (y_mode == Y_MODE_MIC_CALIB && (now - last_cal_activity_ms) >= MIC_CALIB_TIMEOUT_MS) {
+            y_mode = Y_MODE_BRIGHTNESS;
+            memset(led_rgb, 0, sizeof(led_rgb));       // стереть кадр эквалайзера
+            if (EFFECTS[effect_idx].reset) {
+                EFFECTS[effect_idx].reset();           // эффект пойдёт заново
+            }
+            last_sound_ms = now;                       // отсчёт тишины — заново
+        }
+
+        // --- Кнопка KEY (PA0): следующий эффект ---
+        uint8_t btn_down = (HAL_GPIO_ReadPin(BTN_GPIO_PORT, BTN_PIN) == GPIO_PIN_RESET);
+        if (btn_down && !btn_was_down) {
+            effect_step = +1;
+        }
+        btn_was_down = btn_down;
+
+        // --- Микрофон: слушаем, если включён, раз в MIC_POLL_MS.
+        // Хлопком не переключаем, если активен эффект-эквалайзер
+        // или идёт калибровка порога ---
+        if (mic_enabled && !EFFECTS[effect_idx].uses_mic && y_mode != Y_MODE_MIC_CALIB &&
+            (now - last_mic_ms) >= MIC_POLL_MS) {
+            last_mic_ms = now;
+            if (Mic_GetVolume() >= g_mic_threshold && (int32_t)(now - mic_cooldown_till) >= 0) {
+                effect_step = +1;
+                mic_cooldown_till = now + MIC_COOLDOWN_MS;
+            }
+        }
+
+        // --- Эффект, который сам слушает микрофон (эквалайзер): если звука нет
+        // дольше MIC_EQ_SILENCE_MS, уходим на следующий эффект ---
+        if (EFFECTS[effect_idx].uses_mic && y_mode != Y_MODE_MIC_CALIB &&
+            (now - last_mic_ms) >= MIC_POLL_MS) {
+            last_mic_ms = now;
+            if (Mic_GetVolume() >= MIC_EQ_SILENCE_LEVEL) {
+                last_sound_ms = now;                    // звук есть — продлеваем
+            } else if ((now - last_sound_ms) >= MIC_EQ_SILENCE_MS) {
+                effect_step = +1;                       // тишина — меняем эффект
+            }
+        }
+
+        // --- Смена эффекта ---
+        if (effect_step != 0) {
+            int16_t next = (int16_t)effect_idx + effect_step;
+            if (next < 0) next += EFFECT_COUNT;
+            effect_idx = (uint8_t)(next % EFFECT_COUNT);
+
             memset(led_rgb, 0, sizeof(led_rgb)); // стираем кадр предыдущего эффекта
             if (EFFECTS[effect_idx].reset) {
                 EFFECTS[effect_idx].reset();
             }
-            mic_cooldown = MIC_COOLDOWN_FRAMES;  // после смены эффекта микрофон молчит
-        }
-        btn_was_down = btn_down;
-        mic_triggered = 0;
-
-        EFFECTS[effect_idx].run();
-        WS2812_Show();
-
-        // Пауза кадра: слушаем микрофон (8 окон по ~1 мс с шагом 7 мс)
-        uint16_t mic_level = 0;
-        for (uint8_t i = 0; i < MIC_LISTEN_WINDOWS; i++) {
-            uint16_t v = Mic_GetVolume();
-            if (v > mic_level) mic_level = v;
-            HAL_Delay(MIC_LISTEN_STEP_MS);
+            mic_cooldown_till = now + MIC_COOLDOWN_MS;   // после смены микрофон молчит
+            last_sound_ms = now;                         // отсчёт тишины заново
         }
 
-        if (mic_cooldown > 0) {
-            mic_cooldown--;
-        } else if (mic_level >= MIC_TRIGGER_LEVEL) {
-            mic_triggered = 1;                   // переключимся в начале следующего кадра
-            mic_cooldown = MIC_COOLDOWN_FRAMES;
+        // --- Кадр раз в effect_speed_ms: эффект или эквалайзер калибровки ---
+        if ((now - last_frame_ms) >= effect_speed_ms) {
+            last_frame_ms = now;
+            if (y_mode == Y_MODE_MIC_CALIB) {
+                Draw_MicCalibration();
+            } else {
+                EFFECTS[effect_idx].run();
+            }
+            WS2812_Show(brightness);
+        }
+
+        HAL_Delay(1);   // шаг планировщика, 1 мс
+    }
+}
+
+// --- Эквалайзер с курсором порога: рисуется вместо эффекта в режиме калибровки ---
+static void Draw_MicCalibration(void) {
+    memset(led_rgb, 0, sizeof(led_rgb));
+
+    uint16_t vol = Mic_GetVolume();
+
+    // Порог в строках эквалайзера: 1..16 (16 — верхняя строка)
+    uint8_t thresh_h = Mic_VolumeToBars(g_mic_threshold);
+    if (thresh_h < 1) thresh_h = 1;
+
+    // Текущая громкость в строках
+    uint8_t vol_h = Mic_VolumeToBars(vol);
+
+    for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+        // Столбики чуть ниже к краям, как в эффекте-эквалайзере
+        uint8_t dist = (x < 8) ? (uint8_t)(7 - x) : (uint8_t)(x - 8);
+        int16_t h = (int16_t)vol_h - (int16_t)(dist / 2) + ((rand() % 3) - 1);
+        if (h < 0) h = 0;
+        if (h > MATRIX_HEIGHT) h = MATRIX_HEIGHT;
+
+        for (uint8_t i = 0; i < (uint8_t)h; i++) {
+            uint8_t y = (uint8_t)(MATRIX_HEIGHT - 1 - i);   // 0 — нижний пиксель столбика
+            if (i < thresh_h) {
+                WS2812_SetPixel(x, y, 0, 180, 40);          // ниже порога — зелёный
+            } else {
+                WS2812_SetPixel(x, y, 255, 80, 0);          // выше порога — оранжево-красный
+            }
+        }
+    }
+
+    // Горизонтальная линия-курсор на высоте порога
+    uint8_t y_cursor = (uint8_t)(MATRIX_HEIGHT - thresh_h);
+    if (vol >= g_mic_threshold) {
+        // Громкость пересекла порог — вспышка белым
+        for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+            WS2812_SetPixel(x, y_cursor, 220, 255, 255);
+        }
+    } else {
+        for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+            WS2812_SetPixel(x, y_cursor, 0, 120, 255);
         }
     }
 }
@@ -138,12 +278,13 @@ void WS2812_SetPixel(uint8_t x, uint8_t y, uint8_t r, uint8_t g, uint8_t b) {
 }
 
 // --- Формирование буфера DMA и запуск отправки ---
-void WS2812_Show(void) {
+void WS2812_Show(uint8_t brightness) {
     // Ждем завершения предыдущей отправки, если она еще идет
     while (dma_busy);
 
-    // Масштаб яркости кадра по бюджету тока блока питания (256 = 1.0)
-    uint16_t scale = WS2812_CalcBrightnessScale(MAX_CURRENT_MA);
+    // Масштаб: ограничение по току БП (256 = 1.0), затем пользовательская яркость
+    uint32_t scale = WS2812_CalcBrightnessScale(MAX_CURRENT_MA);
+    scale = (scale * brightness) / 255U;
 
     uint32_t buf_idx = 0;
     for (uint16_t i = 0; i < NUM_LEDS; i++) {

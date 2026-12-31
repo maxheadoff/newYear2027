@@ -12,6 +12,9 @@
 
 ADC_HandleTypeDef hadc1;
 
+// Текущий порог срабатывания по громкости (меняется в режиме калибровки)
+uint16_t g_mic_threshold = MIC_TRIGGER_LEVEL;
+
 static float smooth_vol = 0.0f;  // огибающая громкости
 
 void Mic_Init(void) {
@@ -39,6 +42,12 @@ void Mic_Init(void) {
     hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
     HAL_ADC_Init(&hadc1);
 
+    Mic_SelectChannel();
+}
+
+// Переключить АЦП на канал микрофона: джойстик на время опроса осей
+// переводит АЦП на PA4/PA5 и затем возвращает канал обратно.
+void Mic_SelectChannel(void) {
     ADC_ChannelConfTypeDef sConfig = {0};
     sConfig.Channel = MIC_ADC_CHANNEL;
     sConfig.Rank = 1;
@@ -59,6 +68,8 @@ void Mic_Reset(void) {
 }
 
 uint16_t Mic_GetVolume(void) {
+    Mic_SelectChannel();   // канал мог быть переключён джойстиком
+
     uint16_t min_val = 4095;
     uint16_t max_val = 0;
 
@@ -87,4 +98,11 @@ uint16_t Mic_GetVolume(void) {
     }
 
     return (uint16_t)smooth_vol;
+}
+
+// Громкость (единицы АЦП) -> высота столбика эквалайзера 0..MIC_BARS_MAX
+uint8_t Mic_VolumeToBars(uint16_t vol) {
+    uint32_t h = ((uint32_t)vol * MIC_EQ_SENSITIVITY) / ((uint32_t)MIC_LEVEL_DIV * 100U);
+    if (h > MIC_BARS_MAX) h = MIC_BARS_MAX;
+    return (uint8_t)h;
 }

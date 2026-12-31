@@ -1,17 +1,25 @@
+#include "stm32f4xx_hal.h"
 #include "matrix.h"
 #include "effects.h"
 #include <stdlib.h>
 #include <math.h>
 #include <stdbool.h>
 #include <string.h>
+#include "mic.h"
+
+// Затухание снега за кадр (из 256): чем ближе к 256, тем дольше шлейф.
+// При 180/185 снежинка гасла к 8-10 строке и нижние 4 ряда оставались тёмными;
+// 215/240 доживает до нижней строки, оставаясь заметной.
+#define SNOW_FADE_RG  185
+#define SNOW_FADE_B   205
 
 // --- Эффект: Новогодний снегопад ---
 void Effect_Snowfall(void) {
     // 1. Плавное затухание всех пикселей (создает красивый шлейф)
     for (uint16_t i = 0; i < NUM_LEDS; i++) {
-        led_rgb[i][0] = (led_rgb[i][0] * 180) >> 8; // ~70% от предыдущей яркости
-        led_rgb[i][1] = (led_rgb[i][1] * 180) >> 8;
-        led_rgb[i][2] = (led_rgb[i][2] * 185) >> 8; // Синий гаснет чуть медленнее (холодный оттенок)
+        led_rgb[i][0] = (led_rgb[i][0] * SNOW_FADE_RG) >> 8; // ~84% от предыдущей яркости
+        led_rgb[i][1] = (led_rgb[i][1] * SNOW_FADE_RG) >> 8;
+        led_rgb[i][2] = (led_rgb[i][2] * SNOW_FADE_B) >> 8;  // синий гаснет медленнее
     }
 
     // 2. Сдвигаем матрицу вниз на 1 пиксель (идем снизу вверх)
@@ -270,12 +278,519 @@ void Effect_TestFill(void) {
     }
 }
 
+// --- Эффект: надпись «УРРРА!» — буквы вырастают из точки и краснеют ---
+#define GLYPH_W        10
+#define GLYPH_H        14
+#define GLYPH_OFF_X    ((MATRIX_WIDTH  - GLYPH_W) / 2)   // 3 — центрирование по X
+#define GLYPH_OFF_Y    ((MATRIX_HEIGHT - GLYPH_H) / 2)   // 1 — центрирование по Y
+
+#define TEXT_SEQ_LEN      6   // У Р Р Р А !
+#define TEXT_GROW_STEPS  12   // шагов роста буквы (шаг = один период кадра)
+#define TEXT_HOLD_STEPS   6   // сколько шагов держим готовую красную букву
+#define TEXT_BLANK_MS   500   // чёрная пауза после «!» перед новой серией, мс
+
+// Фон: тёмно-фиолетовый (левый верх) -> тёмно-зелёный (правый низ).
+// Значения подобраны так, чтобы фон был заметен, но сильно уступал
+// по яркости красной букве.
+#define TEXT_BG_R0  10
+#define TEXT_BG_G0   0
+#define TEXT_BG_B0  18
+#define TEXT_BG_R1   0
+#define TEXT_BG_G1  15
+#define TEXT_BG_B1   6
+
+// Глифы 10x14: старший бит строки — левая колонка (x = 0)
+static const uint16_t glyph_U[GLYPH_H] = {
+    0b1100000011, // ##......##
+    0b1100000011, // ##......##
+    0b1100000011, // ##......##
+    0b0110000110, // .##....##.
+    0b0110000110, // .##....##.
+    0b0011001100, // ..##..##..
+    0b0011001100, // ..##..##..
+    0b0001111000, // ...####...
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0001100000, // ...##.....
+    0b0111000000  // .###......
+};
+
+static const uint16_t glyph_R[GLYPH_H] = {
+    0b0111111110, // .#########.
+    0b1111111111, // ##########
+    0b1100000011, // ##......##
+    0b1100000011, // ##......##
+    0b1100000011, // ##......##
+    0b1111111111, // ##########
+    0b0111111110, // .#########.
+    0b1100000000, // ##........
+    0b1100000000, // ##........
+    0b1100000000, // ##........
+    0b1100000000, // ##........
+    0b1100000000, // ##........
+    0b1100000000, // ##........
+    0b1100000000  // ##........
+};
+
+static const uint16_t glyph_A[GLYPH_H] = {
+    0b0001111000, // ...####...
+    0b0001111000, // ...####...
+    0b0011001100, // ..##..##..
+    0b0011001100, // ..##..##..
+    0b0110000110, // .##....##.
+    0b0110000110, // .##....##.
+    0b1100000011, // ##......##
+    0b1111111111, // ##########
+    0b1111111111, // ##########
+    0b1100000011, // ##......##
+    0b1100000011, // ##......##
+    0b1100000011, // ##......##
+    0b1100000011, // ##......##
+    0b1100000011  // ##......##
+};
+
+static const uint16_t glyph_BANG[GLYPH_H] = {
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000110000, // ....##....
+    0b0000000000, // ..........
+    0b0000000000, // ..........
+    0b0000110000, // ....##....
+    0b0000110000  // ....##....
+};
+
+static const uint16_t *const text_seq[TEXT_SEQ_LEN] = {
+    glyph_U, glyph_R, glyph_R, glyph_R, glyph_A, glyph_BANG
+};
+
+static uint8_t  text_seq_idx = 0;      // текущий символ последовательности
+static uint8_t  text_step = 0;         // шаг внутри жизни буквы
+static uint32_t text_next_ms = 0;      // время следующего шага
+static uint8_t  text_spawn_x = 0;      // точка появления буквы
+static uint8_t  text_spawn_y = 0;
+static uint8_t  text_r0 = 0, text_g0 = 0, text_b0 = 0;   // стартовый цвет буквы
+static uint8_t  text_inited = 0;
+static uint8_t  text_blank = 0;        // 1 — чёрная пауза между сериями
+static uint32_t text_blank_until = 0;  // когда пауза закончится
+
+// Экранные координаты (x = 0 слева): панель уложена зеркально по X, поэтому
+// перед записью в матрицу координата X отражается.
+static void Text_SetPixel(uint8_t x, uint8_t y, uint8_t r, uint8_t g, uint8_t b) {
+    if (x >= MATRIX_WIDTH || y >= MATRIX_HEIGHT) return;
+    WS2812_SetPixel((uint8_t)(MATRIX_WIDTH - 1 - x), y, r, g, b);
+}
+
+// Новая точка появления и новый яркий оттенок (заведомо не красный)
+static void Text_RandomStart(void) {
+    text_spawn_x = (uint8_t)(rand() % MATRIX_WIDTH);
+    text_spawn_y = (uint8_t)(rand() % MATRIX_HEIGHT);
+
+    uint8_t hue = (uint8_t)(30 + (rand() % 190));   // 30..219: от жёлто-зелёного до пурпурного
+    HSV_to_RGB_Safe(hue, 255, 255, &text_r0, &text_g0, &text_b0);
+}
+
+// Погасить весь экран
+static void Text_Clear(void) {
+    for (uint8_t y = 0; y < MATRIX_HEIGHT; y++) {
+        for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+            Text_SetPixel(x, y, 0, 0, 0);
+        }
+    }
+}
+
+void Effect_TextUrra(void) {
+    uint32_t now = HAL_GetTick();
+    uint16_t step_ms = (effect_speed_ms != 0) ? effect_speed_ms : 65;
+
+    if (!text_inited) {
+        text_inited = 1;
+        text_seq_idx = 0;
+        text_step = 0;
+        Text_RandomStart();
+        text_next_ms = now + step_ms;
+    }
+
+    // Чёрная пауза после «!» — экран погашен TEXT_BLANK_MS
+    if (text_blank) {
+        if ((int32_t)(now - text_blank_until) < 0) {
+            Text_Clear();
+            return;
+        }
+        // Пауза вышла — запускаем серию заново с «У»
+        text_blank = 0;
+        text_seq_idx = 0;
+        text_step = 0;
+        Text_RandomStart();
+        text_next_ms = now + step_ms;
+    }
+
+    // Неблокирующее продвижение по шагам по HAL_GetTick()
+    while ((int32_t)(now - text_next_ms) >= 0) {
+        text_next_ms += step_ms;
+
+        if (text_step >= TEXT_GROW_STEPS + TEXT_HOLD_STEPS) {
+            text_step = 0;
+            if (text_seq_idx >= (uint8_t)(TEXT_SEQ_LEN - 1)) {
+                // «!» отстоялся — гасим экран на паузу
+                text_blank = 1;
+                text_blank_until = now + TEXT_BLANK_MS;
+                Text_Clear();
+                return;
+            }
+            text_seq_idx++;
+            Text_RandomStart();
+        } else {
+            text_step++;
+        }
+    }
+
+    uint8_t progress = (uint8_t)((text_step * 100) / TEXT_GROW_STEPS);
+    if (progress > 100) progress = 100;
+
+    // Цвет: от стартового оттенка к чистому красному
+    uint8_t r = (uint8_t)((int16_t)text_r0 + ((int16_t)(255 - text_r0) * progress) / 100);
+    uint8_t g = (uint8_t)((int16_t)text_g0 - ((int16_t)text_g0 * progress) / 100);
+    uint8_t b = (uint8_t)((int16_t)text_b0 - ((int16_t)text_b0 * progress) / 100);
+
+    // Фон: диагональный градиент от тёмно-фиолетового к тёмно-зелёному
+    for (uint8_t y = 0; y < MATRIX_HEIGHT; y++) {
+        for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+            int16_t k = (int16_t)x + (int16_t)y;   // 0..30
+            uint8_t br = (uint8_t)(TEXT_BG_R0 + ((TEXT_BG_R1 - TEXT_BG_R0) * k) / 30);
+            uint8_t bg = (uint8_t)(TEXT_BG_G0 + ((TEXT_BG_G1 - TEXT_BG_G0) * k) / 30);
+            uint8_t bb = (uint8_t)(TEXT_BG_B0 + ((TEXT_BG_B1 - TEXT_BG_B0) * k) / 30);
+            Text_SetPixel(x, y, br, bg, bb);
+        }
+    }
+
+    // Буква: каждый пиксель глифа летит от точки появления к своему месту
+    const uint16_t *glyph = text_seq[text_seq_idx];
+
+    for (uint8_t gy = 0; gy < GLYPH_H; gy++) {
+        uint16_t row = glyph[gy];
+        if (row == 0) continue;
+
+        for (uint8_t gx = 0; gx < GLYPH_W; gx++) {
+            if ((row & (uint16_t)(1U << (GLYPH_W - 1 - gx))) == 0) continue;
+
+            int16_t tx = (int16_t)GLYPH_OFF_X + (int16_t)gx;
+            int16_t ty = (int16_t)GLYPH_OFF_Y + (int16_t)gy;
+
+            int16_t cx = (int16_t)text_spawn_x + ((tx - (int16_t)text_spawn_x) * (int16_t)progress) / 100;
+            int16_t cy = (int16_t)text_spawn_y + ((ty - (int16_t)text_spawn_y) * (int16_t)progress) / 100;
+
+            if (cx < 0) cx = 0; else if (cx > MATRIX_WIDTH - 1) cx = MATRIX_WIDTH - 1;
+            if (cy < 0) cy = 0; else if (cy > MATRIX_HEIGHT - 1) cy = MATRIX_HEIGHT - 1;
+
+            Text_SetPixel((uint8_t)cx, (uint8_t)cy, r, g, b);
+        }
+    }
+}
+
+void Effect_TextUrra_Reset(void) {
+    text_inited = 0;
+    text_step = 0;
+    text_seq_idx = 0;
+    text_next_ms = 0;
+    text_blank = 0;
+    text_blank_until = 0;
+}
+
+// ============================================================================
+// Салют, эквалайзер, камин, «Матрица», плазма
+// ============================================================================
+
+// Экранные координаты: x = 0 слева, y = 0 СВЕРХУ — так же, как в матрице
+// проекта (в Worm_StepToXY row 0 соответствует y = MATRIX_HEIGHT - 1).
+// Поэтому разворот по Y, который предполагал исходный код, не нужен.
+static inline void SetXY(uint8_t x, uint8_t y, uint8_t r, uint8_t g, uint8_t b) {
+    WS2812_SetPixel(x, y, r, g, b);
+}
+
+// Синус на 64 шага (значения 0..255) — быстрые вычисления без math.h
+static const uint8_t SIN64[64] = {
+    128,140,152,165,176,188,198,208,218,226,234,240,245,250,253,254,
+    255,254,253,250,245,240,234,226,218,208,198,188,176,165,152,140,
+    128,115,103, 90, 79, 67, 57, 47, 37, 29, 21, 15, 10,  5,  2,  1,
+      0,  1,  2,  5, 10, 15, 21, 29, 37, 47, 57, 67, 79, 90,103,115
+};
+
+// --- Эффект: новогодний салют (залпы по таймеру) ---
+#define FW_SPARKS 20
+
+typedef struct {
+    int16_t x, y;     // координаты в формате 8.8 (умножены на 256)
+    int16_t vx, vy;   // скорость
+} Spark_t;
+
+static uint8_t  fw_state = 0;      // 0 — пауза, 1 — взлёт ракеты, 2 — взрыв искр
+static uint16_t fw_timer = 0;
+static int16_t  fw_rx, fw_ry, fw_rvy, fw_target_y;
+static uint8_t  fw_hue = 0;
+static uint8_t  fw_life = 0;
+static Spark_t  fw_sparks[FW_SPARKS];
+
+void Effect_Fireworks_Reset(void) {
+    fw_state = 0;
+    fw_timer = 0;
+    fw_life = 0;
+}
+
+void Effect_Fireworks(void) {
+    // Плавное затухание хвостов вместо резкой очистки
+    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+        led_rgb[i][0] = (led_rgb[i][0] * 180) >> 8;
+        led_rgb[i][1] = (led_rgb[i][1] * 180) >> 8;
+        led_rgb[i][2] = (led_rgb[i][2] * 180) >> 8;
+    }
+
+    if (fw_state == 0) {
+        if (++fw_timer >= 18) {          // пауза между залпами (~1.2 с при кадре 65 мс)
+            fw_timer = 0;
+            fw_state = 1;
+            fw_rx = (int16_t)((3 + (rand() % 10)) << 8);
+            fw_ry = 15 << 8;             // старт с нижней строки (y = 15 — низ экрана)
+            fw_target_y = (int16_t)((2 + (rand() % 6)) << 8);
+            fw_rvy = -190;
+            fw_hue = (uint8_t)(rand() & 0xFF);
+        }
+    } else if (fw_state == 1) {
+        fw_ry += fw_rvy;
+        fw_rvy += 4;                     // лёгкое торможение при взлёте
+        uint8_t r, g, b;
+        HSV_to_RGB_Safe(fw_hue, 120, 255, &r, &g, &b);
+        SetXY((uint8_t)(fw_rx >> 8), (uint8_t)(fw_ry >> 8), r, g, b);
+
+        if (fw_ry <= fw_target_y || fw_rvy >= -30) {
+            fw_state = 2;
+            fw_life = 255;
+            for (uint8_t i = 0; i < FW_SPARKS; i++) {
+                fw_sparks[i].x = fw_rx;
+                fw_sparks[i].y = fw_ry;
+                uint8_t ang = (uint8_t)((i * 64) / FW_SPARKS);
+                int16_t spd = (int16_t)(70 + (rand() % 90));
+                int16_t cos_v = (int16_t)SIN64[(ang + 16) & 63] - 128;
+                int16_t sin_v = (int16_t)SIN64[ang & 63] - 128;
+                fw_sparks[i].vx = (int16_t)((cos_v * spd) >> 7);
+                fw_sparks[i].vy = (int16_t)((sin_v * spd) >> 7);
+            }
+        }
+    } else {
+        uint8_t active = 0;
+        for (uint8_t i = 0; i < FW_SPARKS; i++) {
+            fw_sparks[i].x += fw_sparks[i].vx;
+            fw_sparks[i].y += fw_sparks[i].vy;
+            fw_sparks[i].vy += 6;                        // гравитация тянет искры вниз
+            fw_sparks[i].vx = (int16_t)((fw_sparks[i].vx * 240) >> 8);
+
+            int16_t px = fw_sparks[i].x >> 8;
+            int16_t py = fw_sparks[i].y >> 8;
+            if (px >= 0 && px < MATRIX_WIDTH && py >= 0 && py < MATRIX_HEIGHT) {
+                uint8_t r, g, b;
+                // в конце жизни искры слегка мерцают золотым
+                uint8_t sat = (fw_life < 90 && (rand() & 1)) ? 60 : 255;
+                HSV_to_RGB_Safe((uint8_t)(fw_hue + (i * 4)), sat, fw_life, &r, &g, &b);
+                SetXY((uint8_t)px, (uint8_t)py, r, g, b);
+                active = 1;
+            }
+        }
+        if (fw_life > 11) fw_life -= 11; else fw_life = 0;
+        if (fw_life == 0 || !active) fw_state = 0;
+    }
+}
+
+// --- Эффект: эквалайзер по уровню с микрофона (масштаб MIC_LEVEL_DIV из mic.h) ---
+
+static uint8_t audio_bars[MATRIX_WIDTH];
+static uint8_t audio_peaks[MATRIX_WIDTH];
+static uint8_t audio_peak_hold[MATRIX_WIDTH];
+
+void Effect_AudioBars_Reset(void) {
+    for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+        audio_bars[x] = 0;
+        audio_peaks[x] = 0;
+        audio_peak_hold[x] = 0;
+    }
+}
+
+void Effect_AudioBars(void) {
+    // Громкость -> уровень в столбиках 0..16 (с учётом MIC_EQ_SENSITIVITY)
+    uint8_t level = Mic_VolumeToBars(Mic_GetVolume());
+
+    memset(led_rgb, 0, sizeof(led_rgb));
+
+    for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+        uint8_t dist = (x < 8) ? (uint8_t)(7 - x) : (uint8_t)(x - 8);
+        int16_t target = (int16_t)level - (int16_t)(dist / 2) + ((rand() % 3) - 1);
+        if (target < 0) target = 0;
+        if (target > MATRIX_HEIGHT) target = MATRIX_HEIGHT;
+
+        if ((uint8_t)target > audio_bars[x]) audio_bars[x] = (uint8_t)target;
+        else if (audio_bars[x] > 0) audio_bars[x]--;
+
+        if (audio_bars[x] >= audio_peaks[x]) {
+            audio_peaks[x] = audio_bars[x];
+            audio_peak_hold[x] = 8;
+        } else if (audio_peak_hold[x] > 0) {
+            audio_peak_hold[x]--;
+        } else if (audio_peaks[x] > 0) {
+            audio_peaks[x]--;
+        }
+
+        // Столбец растёт снизу вверх
+        for (uint8_t h = 0; h < audio_bars[x]; h++) {
+            uint8_t y = (uint8_t)(MATRIX_HEIGHT - 1 - h);
+            if (h < 6)       SetXY(x, y, 0, 220, 40);      // зелёный низ
+            else if (h < 12) SetXY(x, y, 255, 180, 0);     // жёлтая середина
+            else             SetXY(x, y, 255, 20, 0);      // красный верх
+        }
+        // Белая точка-пик над столбцом
+        if (audio_peaks[x] > 0 && audio_peaks[x] <= MATRIX_HEIGHT) {
+            SetXY(x, (uint8_t)(MATRIX_HEIGHT - audio_peaks[x]), 180, 220, 255);
+        }
+    }
+}
+
+// --- Эффект: уютный камин с искрами ---
+static uint8_t fireplace_heat[MATRIX_HEIGHT][MATRIX_WIDTH];
+
+void Effect_Fireplace_Reset(void) {
+    memset(fireplace_heat, 0, sizeof(fireplace_heat));
+}
+
+void Effect_Fireplace(void) {
+    // 1. Остывание клеток
+    for (uint8_t y = 0; y < MATRIX_HEIGHT; y++) {
+        for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+            uint8_t cool = (uint8_t)(rand() % 18);
+            fireplace_heat[y][x] = (fireplace_heat[y][x] > cool)
+                                 ? (uint8_t)(fireplace_heat[y][x] - cool) : 0;
+        }
+    }
+
+    // 2. Подъём тепла от нижней строки вверх
+    for (uint8_t y = 0; y < MATRIX_HEIGHT - 1; y++) {
+        for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+            uint8_t xl = (x == 0) ? 0 : (uint8_t)(x - 1);
+            uint8_t xr = (x == MATRIX_WIDTH - 1) ? (uint8_t)(MATRIX_WIDTH - 1) : (uint8_t)(x + 1);
+            fireplace_heat[y][x] = (uint8_t)(((uint16_t)fireplace_heat[y + 1][xl]
+                                            + fireplace_heat[y + 1][x] * 2
+                                            + fireplace_heat[y + 1][xr]) >> 2);
+        }
+    }
+
+    // 3. Подброс новых углей внизу и редких искр
+    for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+        if ((rand() & 3) != 0) {
+            fireplace_heat[MATRIX_HEIGHT - 1][x] = (uint8_t)(170 + (rand() % 86));
+        }
+    }
+    if ((rand() % 6) == 0) {
+        fireplace_heat[MATRIX_HEIGHT - 5][2 + (rand() % 12)] = 255;   // вылетающая искра
+    }
+
+    // 4. Температура -> палитра огня
+    for (uint8_t y = 0; y < MATRIX_HEIGHT; y++) {
+        for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+            uint8_t t = fireplace_heat[y][x];
+            uint8_t r, g, b;
+            if (t < 85) {
+                r = (uint8_t)(t * 3); g = 0; b = 0;
+            } else if (t < 170) {
+                r = 255; g = (uint8_t)((t - 85) * 3); b = 0;
+            } else {
+                r = 255; g = 255; b = (uint8_t)((t - 170) * 2);
+            }
+            SetXY(x, y, r, g, b);
+        }
+    }
+}
+
+// --- Эффект: цифровой дождь «Матрица» ---
+static int8_t  rain_drop_y[MATRIX_WIDTH]  = { -2, -8, -4, -12, -1, -6, -10, -3, -9, -5, -14, -7, -2, -11, -4, -8 };
+static uint8_t rain_speed_div[MATRIX_WIDTH] = { 1, 2, 1, 3, 1, 2, 2, 1, 3, 1, 2, 1, 2, 3, 1, 2 };
+static uint8_t rain_tick = 0;
+
+void Effect_MatrixRain_Reset(void) {
+    static const int8_t start_y[MATRIX_WIDTH] = { -2, -8, -4, -12, -1, -6, -10, -3, -9, -5, -14, -7, -2, -11, -4, -8 };
+    for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+        rain_drop_y[x] = start_y[x];
+        rain_speed_div[x] = 1;
+    }
+    rain_tick = 0;
+}
+
+void Effect_MatrixRain(void) {
+    rain_tick++;
+
+    // Плавное затухание зелёного шлейфа
+    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+        led_rgb[i][0] = (led_rgb[i][0] * 140) >> 8;
+        led_rgb[i][1] = (led_rgb[i][1] * 195) >> 8;
+        led_rgb[i][2] = (led_rgb[i][2] * 140) >> 8;
+    }
+
+    for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+        if ((rain_tick % rain_speed_div[x]) == 0) {
+            if (rain_drop_y[x] >= 0 && rain_drop_y[x] < MATRIX_HEIGHT) {
+                SetXY(x, (uint8_t)rain_drop_y[x], 0, 255, 45);       // бывшая голова — зелёная
+            }
+            rain_drop_y[x]++;
+            if (rain_drop_y[x] >= 0 && rain_drop_y[x] < MATRIX_HEIGHT) {
+                SetXY(x, (uint8_t)rain_drop_y[x], 160, 255, 180);    // новая голова — почти белая
+            }
+            if (rain_drop_y[x] >= MATRIX_HEIGHT + 2) {
+                rain_drop_y[x] = (int8_t)(-(1 + (rand() % 10)));
+                rain_speed_div[x] = (uint8_t)(1 + (rand() % 3));
+            }
+        }
+    }
+}
+
+// --- Эффект: плавная плазма (лава-лампа) ---
+static uint8_t plasma_t = 0;
+
+void Effect_Plasma_Reset(void) {
+    plasma_t = 0;
+}
+
+void Effect_Plasma(void) {
+    plasma_t++;
+
+    for (uint8_t y = 0; y < MATRIX_HEIGHT; y++) {
+        for (uint8_t x = 0; x < MATRIX_WIDTH; x++) {
+            uint8_t v1 = SIN64[(x * 3 + plasma_t) & 63];
+            uint8_t v2 = SIN64[(y * 3 + (plasma_t >> 1)) & 63];
+            uint8_t v3 = SIN64[((x + y) * 2 + plasma_t) & 63];
+            uint8_t hue = (uint8_t)((v1 + v2 + v3) / 3);
+            uint8_t r, g, b;
+            HSV_to_RGB_Safe(hue, 255, 255, &r, &g, &b);
+            SetXY(x, y, r, g, b);
+        }
+    }
+}
+
 // --- Таблица эффектов (перебор по кнопке B1) ---
 // Effect_TestFill (диагностическая мигающая заливка) намеренно не в таблице —
 // код оставлен, чтобы при необходимости быстро включить его обратно.
 const Effect_t EFFECTS[] = {
-    { Effect_Snowfall,     NULL },
-    { Effect_WaterRipples, Effect_WaterRipples_Reset },
-    { Effect_FireWorms,    Effect_FireWorms_Reset }
+    { Effect_Snowfall,     NULL,                       0 },
+    { Effect_WaterRipples, Effect_WaterRipples_Reset,  0 },
+    { Effect_FireWorms,    Effect_FireWorms_Reset,     0 },
+    { Effect_TextUrra,     Effect_TextUrra_Reset,      0 },
+    { Effect_Fireworks,    Effect_Fireworks_Reset,     0 },
+    { Effect_AudioBars,    Effect_AudioBars_Reset,     1 },   // сам читает микрофон
+    { Effect_Fireplace,    Effect_Fireplace_Reset,     0 },
+    { Effect_MatrixRain,   Effect_MatrixRain_Reset,    0 },
+    { Effect_Plasma,       Effect_Plasma_Reset,        0 }
 };
 const uint8_t EFFECT_COUNT = (uint8_t)(sizeof(EFFECTS) / sizeof(EFFECTS[0]));
